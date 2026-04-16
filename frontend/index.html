@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Marcus AI</title>
+<!-- LiveKit Real-Time WebRTC Client -->
+<script src="https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.umd.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: system-ui, sans-serif;
+    color: white;
+    overflow: hidden;
+  }
+  canvas { display: block; cursor: crosshair; }
+  
+  #ui-layer {
+    position: absolute;
+    bottom: 50px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    width: 100%;
+    pointer-events: none;
+  }
+
+  #label {
+    font-size: 11px;
+    letter-spacing: 0.5em;
+    color: #444;
+    text-transform: uppercase;
+    transition: color 0.4s ease;
+  }
+  #label.active { color: #00ffcc; text-shadow: 0 0 10px #00ffcc; }
+  
+  #status {
+    margin-top: 6px;
+    font-size: 9px;
+    letter-spacing: 0.2em;
+    color: #666;
+    height: 15px;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+
+<div id="ui-layer">
+  <div id="label">Marcus AI</div>
+  <div id="status">Standby - Double Click to Talk</div>
+</div>
+
+<script>
+// ---------- PARTICLE UI LOGIC ----------
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const label = document.getElementById('label');
+const statusText = document.getElementById('status');
+const S = 480;
+cv.width = S; cv.height = S;
+cv.style.width = S + 'px';
+cv.style.height = S + 'px';
+
+const cx = S / 2, cy = S / 2, R = 165;
+const FOV = 800;
+const N = 14000;
+
+let rotY = 0;
+let autoSpeed = 0.006;
+let targetAutoSpeed = 0.006;
+
+let manualRotY = 0;
+let manualRotX = 0;
+let velRotY = 0;
+let velRotX = 0;
+
+let dragging = false;
+let dragX = 0, dragY = 0;
+let prevDragX = 0, prevDragY = 0;
+
+const SPRING  = 0.045;
+const DAMPING = 0.82;
+
+const pts = Array.from({ length: N }, () => {
+  const theta   = Math.acos(2 * Math.random() - 1);
+  const phi     = Math.random() * Math.PI * 2;
+  const scatter = 1 + (Math.random() - 0.5) * 0.06;
+  const drift   = (Math.random() - 0.5) * 0.0005;
+  const sz      = Math.random() * Math.random() * 1.5 + 0.18;
+  return { theta, phi, scatter, drift, sz,
+           dx:0, dy:0, dz:0, vx:0, vy:0, vz:0 };
+});
+
+function rotX(x, y, z, a) {
+  const c = Math.cos(a), s = Math.sin(a);
+  return { x, y: y*c - z*s, z: y*s + z*c };
+}
+function proj(x, y, z) {
+  const sc = FOV / (FOV + z);
+  return { sx: cx + x*sc, sy: cy + y*sc, sc };
+}
+
+function frame() {
+  autoSpeed += (targetAutoSpeed - autoSpeed) * 0.035;
+  rotY += autoSpeed;
+  velRotY *= 0.92;
+  velRotX *= 0.92;
+  manualRotY += velRotY;
+  manualRotX += velRotX;
+  manualRotX = Math.max(-0.6, Math.min(0.6, manualRotX));
+
+  ctx.fillStyle = 'rgba(0,0,0,0.14)';
+  ctx.fillRect(0, 0, S, S);
+
+  const totalY = rotY + manualRotY;
+  const totalX = manualRotX;
+
+  const out = pts.map(p => {
+    p.phi += p.drift;
+    const r   = R * p.scatter;
+    const sinT = Math.sin(p.theta);
+    const cosT = Math.cos(p.theta);
+
+    let bx = r * sinT * Math.cos(p.phi + totalY);
+    let by = r * cosT;
+    let bz = r * sinT * Math.sin(p.phi + totalY);
+
+    const rx = rotX(bx, by, bz, totalX);
+    bx = rx.x; by = rx.y; bz = rx.z;
+    const { sx: bsx, sy: bsy, sc: bsc } = proj(bx, by, bz);
+
+    p.vx += -p.dx * SPRING;
+    p.vy += -p.dy * SPRING;
+    p.vz += -p.dz * SPRING;
+
+    if (dragging) {
+      const ddx = bsx - dragX;
+      const ddy = bsy - dragY;
+      const dist = Math.sqrt(ddx*ddx + ddy*ddy);
+      const PULL_R = 80;
+
+      if (dist < PULL_R && dist > 0) {
+        const t = 1 - dist / PULL_R;
+        const t2 = t * t;
+        const pull = t2 * 7.0 * bsc;
+        p.vx -= (ddx / dist) * pull;
+        p.vy -= (ddy / dist) * pull;
+        const swirl = t2 * 11.0 * bsc;
+        p.vx += ( ddy / dist) * swirl * 0.35;
+        p.vy += (-ddx / dist) * swirl * 0.35;
+        p.vz += (Math.random() - 0.5) * t2 * 9;
+      }
+    }
+
+    p.vx *= DAMPING; p.vy *= DAMPING; p.vz *= DAMPING;
+    p.dx += p.vx;    p.dy += p.vy;    p.dz += p.vz;
+
+    const fx = bx + p.dx;
+    const fy = by + p.dy;
+    const fz = bz + p.dz;
+    const { sx, sy, sc } = proj(fx, fy, fz);
+
+    const depth      = (bz + R) / (2 * R);
+    const brightness  = Math.min(255, Math.floor((0.25 + depth * 0.75) * 255));
+    const alpha       = Math.min(0.94, (0.16 + depth * 0.76) * (0.5 + Math.random() * 0.5));
+    const size        = p.sz * sc;
+
+    return { sx, sy, z: fz, brightness, alpha, size };
+  });
+
+  out.sort((a, b) => a.z - b.z);
+
+  for (const p of out) {
+    ctx.beginPath();
+    ctx.arc(p.sx, p.sy, Math.max(0.12, p.size), 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(${p.brightness},${p.brightness},${p.brightness},${p.alpha.toFixed(2)})`;
+    ctx.fill();
+  }
+  requestAnimationFrame(frame);
+}
+
+function getPos(e) {
+  const rect = cv.getBoundingClientRect();
+  const scaleX = S / rect.width;
+  const scaleY = S / rect.height;
+  const src = e.touches ? e.touches[0] : e;
+  return {
+    x: (src.clientX - rect.left) * scaleX,
+    y: (src.clientY - rect.top)  * scaleY
+  };
+}
+
+function onStart(e) { e.preventDefault(); dragging=true; const pos=getPos(e); dragX=prevDragX=pos.x; dragY=prevDragY=pos.y; velRotY=velRotX=0; }
+function onMove(e) { e.preventDefault(); if(!dragging)return; const pos=getPos(e); velRotY+=(pos.x-prevDragX)*0.009; velRotX+=(pos.y-prevDragY)*0.009; prevDragX=dragX; prevDragY=dragY; dragX=pos.x; dragY=pos.y; }
+function onEnd() { dragging=false; }
+
+cv.addEventListener('mousedown', onStart);
+cv.addEventListener('mousemove', onMove);
+cv.addEventListener('mouseup', onEnd);
+cv.addEventListener('mouseleave', onEnd);
+cv.addEventListener('touchstart', onStart, { passive: false });
+cv.addEventListener('touchmove',  onMove,  { passive: false });
+cv.addEventListener('touchend',   onEnd);
+
+frame();
+
+// ---------- AI INTEGRATION (WebRTC LiveKit + Gemini Multimodal) ----------
+let room = null;
+let isConnected = false;
+
+async function connectToMarcus() {
+    setMarcusState('processing');
+    try {
+        statusText.innerText = "Requesting Gateway Token...";
+        // 1. Fetch short-lived Room Token from Flask
+        const resp = await fetch('/api/token');
+        const data = await resp.json();
+        
+        // 2. Initialize WebRTC Room
+        room = new LivekitClient.Room({
+            audioCaptureDefaults: { autoGainControl: true, echoCancellation: true, noiseSuppression: true }
+        });
+        
+        // 3. Mount incoming Marcus AI Audio to the DOM
+        room.on(LivekitClient.RoomEvent.TrackSubscribed, (track, publication, participant) => {
+            if (track.kind === 'audio') {
+                const element = track.attach();
+                document.body.appendChild(element);
+            }
+        });
+        
+        // 4. Listen for realtime amplitude/speaker changes to animate sphere
+        room.on(LivekitClient.RoomEvent.ActiveSpeakersChanged, (speakers) => {
+            if (speakers.length > 0 && speakers[0].identity !== 'Boss') {
+                setMarcusState('speaking');
+            } else {
+                setMarcusState('listening');
+            }
+        });
+
+        // 5. Connect securely to Cloud
+        statusText.innerText = "Connecting to Satellite...";
+        await room.connect(data.url, data.token);
+        
+        // 6. Open Microphone permanently (WebRTC Stream)
+        await room.localParticipant.setMicrophoneEnabled(true);
+        
+        isConnected = true;
+        setMarcusState('listening');
+        
+    } catch (e) {
+        console.error("LiveKit connection failed:", e);
+        statusText.innerText = "Connection Failed. (Is Server Running?)";
+        setMarcusState('standby');
+        isConnected = false;
+    }
+}
+
+// Double click anywhere to toggle WebRTC Connection!
+cv.addEventListener('dblclick', async () => {
+    if (!isConnected) {
+        await connectToMarcus();
+    } else {
+        await room.disconnect();
+        isConnected = false;
+        setMarcusState('standby');
+    }
+});
+
+function setMarcusState(state) {
+    if (state === 'listening') {
+        label.classList.add('active');
+        statusText.innerText = "WebRTC Connected. Speak freely! (Dbl-click to hang up)";
+        targetAutoSpeed = 0.002;
+    } else if (state === 'processing') {
+        label.classList.remove('active');
+        targetAutoSpeed = 0.04; 
+    } else if (state === 'speaking') {
+        label.classList.add('active');
+        statusText.innerText = "Marcus is speaking...";
+        targetAutoSpeed = 0.12; // Spin fast when he talks!
+    } else {
+        label.classList.remove('active');
+        statusText.innerText = "Standby - Double Click to Connect Telepathy";
+        targetAutoSpeed = 0.006;
+    }
+}
+
+setMarcusState('standby');
+</script>
+</body>
+</html>
